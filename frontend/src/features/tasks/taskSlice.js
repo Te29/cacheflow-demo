@@ -4,62 +4,37 @@ import axios from 'axios';
 const API_URL = 'http://localhost:3001/tasks';
 const CACHE_API_URL = 'http://localhost:3001/cache';
 
+// Step 1 — Fetch all tasks (always hits DB, selectively caches in Redis)
 export const fetchTasks = createAsyncThunk(
   'tasks/fetchTasks',
   async (_, { rejectWithValue }) => {
     try {
       const response = await axios.get(API_URL);
-      return response.data; // { tasks, metadata }
+      return response.data;
     } catch (error) {
       return rejectWithValue(error.response?.data || 'Failed to fetch tasks');
     }
   },
 );
 
-export const addTask = createAsyncThunk(
-  'tasks/addTask',
-  async (taskText, { rejectWithValue }) => {
-    try {
-      const response = await axios.post(API_URL, { text: taskText });
-      return response.data;
-    } catch (error) {
-      return rejectWithValue(error.response?.data || 'Failed to add task');
-    }
-  },
-);
-
-export const toggleTask = createAsyncThunk(
-  'tasks/toggleTask',
-  async (task, { rejectWithValue }) => {
-    try {
-      const response = await axios.put(`${API_URL}/${task.id}`, {
-        ...task,
-        completed: !task.completed,
-      });
-      return response.data;
-    } catch (error) {
-      return rejectWithValue(error.response?.data || 'Failed to update task');
-    }
-  },
-);
-
-export const deleteTask = createAsyncThunk(
-  'tasks/deleteTask',
+// Steps 2 & 3 — Fetch single task by ID (Redis hit or DB hit)
+export const fetchTaskById = createAsyncThunk(
+  'tasks/fetchTaskById',
   async (taskId, { rejectWithValue }) => {
     try {
-      await axios.delete(`${API_URL}/${taskId}`);
-      return taskId;
+      const response = await axios.get(`${API_URL}/${taskId}`);
+      return response.data;
     } catch (error) {
-      return rejectWithValue(error.response?.data || 'Failed to delete task');
+      return rejectWithValue(error.response?.data || 'Failed to fetch task');
     }
   },
 );
 
-export const clearCache = createAsyncThunk(
-  'tasks/clearCache',
-  async (_, { rejectWithValue }) => {
+export const clearCacheForTask = createAsyncThunk(
+  'tasks/clearCacheForTask',
+  async (taskId, { rejectWithValue }) => {
     try {
-      const response = await axios.post(`${CACHE_API_URL}/clear`);
+      const response = await axios.post(`${CACHE_API_URL}/clear/${taskId}`);
       return response.data;
     } catch (error) {
       return rejectWithValue(error.response?.data || 'Failed to clear cache');
@@ -73,23 +48,22 @@ const tasksSlice = createSlice({
     items: [],
     loading: false,
     error: null,
-    performanceMetrics: {
-      lastFetchDuration: null,
-      lastFetchSource: null,
-      lastFetchTimestamp: null,
-      fetchHistory: [],
-    },
-    cacheStatus: {
-      isCached: false,
-      lastCleared: null,
-    },
+    // Step 1 metadata
+    allTasksMeta: null, // { source, dbDuration, timestamp }
+    // Steps 2 & 3 — per-task lookup results
+    lookups: [], // [{ task, source, duration, timestamp }]
+    lookupLoading: false,
   },
   reducers: {
     clearError: (state) => {
       state.error = null;
     },
+    clearLookups: (state) => {
+      state.lookups = [];
+    },
   },
   extraReducers: (builder) => {
+    // fetchTasks
     builder
       .addCase(fetchTasks.pending, (state) => {
         state.loading = true;
@@ -99,71 +73,47 @@ const tasksSlice = createSlice({
         state.loading = false;
         const { tasks, metadata } = action.payload;
         state.items = tasks;
-
-        // Store performance metrics
-        state.performanceMetrics.lastFetchDuration = metadata.duration;
-        state.performanceMetrics.lastFetchSource = metadata.source;
-        state.performanceMetrics.lastFetchTimestamp = metadata.timestamp;
-
-        state.performanceMetrics.fetchHistory.unshift({
-          duration: metadata.duration,
-          source: metadata.source,
-          timestamp: metadata.timestamp,
-          taskCount: tasks.length,
-        });
-        if (state.performanceMetrics.fetchHistory.length > 10) {
-          state.performanceMetrics.fetchHistory.pop();
-        }
-
-        state.cacheStatus.isCached = metadata.cached;
+        state.allTasksMeta = metadata;
       })
       .addCase(fetchTasks.rejected, (state, action) => {
         state.loading = false;
         state.error = action.payload;
       });
 
-    builder.addCase(addTask.fulfilled, (state, action) => {
-      state.items.push(action.payload);
-      state.cacheStatus.isCached = false;
-    });
+    // fetchTaskById
+    builder
+      .addCase(fetchTaskById.pending, (state) => {
+        state.lookupLoading = true;
+      })
+      .addCase(fetchTaskById.fulfilled, (state, action) => {
+        state.lookupLoading = false;
+        const { task, metadata } = action.payload;
+        state.lookups.unshift({
+          task,
+          source: metadata.source,
+          duration: metadata.duration,
+          timestamp: metadata.timestamp,
+        });
+      })
+      .addCase(fetchTaskById.rejected, (state, action) => {
+        state.lookupLoading = false;
+        state.error = action.payload;
+      });
 
-    builder.addCase(toggleTask.fulfilled, (state, action) => {
-      const index = state.items.findIndex(
-        (task) => task.id === action.payload.id,
-      );
-      if (index !== -1) state.items[index] = action.payload;
-      state.cacheStatus.isCached = false;
-    });
-
-    builder.addCase(deleteTask.fulfilled, (state, action) => {
-      state.items = state.items.filter((task) => task.id !== action.payload);
-      state.cacheStatus.isCached = false;
-    });
-
-    builder.addCase(clearCache.fulfilled, (state) => {
-      state.cacheStatus.isCached = false;
-      state.cacheStatus.lastCleared = new Date().toISOString();
+    // clearCacheForTask
+    builder.addCase(clearCacheForTask.fulfilled, (state) => {
+      // noop — just triggers cache invalidation on backend
     });
   },
 });
 
-export const { clearError } = tasksSlice.actions;
+export const { clearError, clearLookups } = tasksSlice.actions;
 export default tasksSlice.reducer;
 
 // Selectors
 export const selectAllTasks = (state) => state.tasks.items;
 export const selectTasksLoading = (state) => state.tasks.loading;
 export const selectTasksError = (state) => state.tasks.error;
-export const selectActiveTasks = (state) =>
-  state.tasks.items.filter((task) => !task.completed);
-export const selectCompletedTasks = (state) =>
-  state.tasks.items.filter((task) => task.completed);
-export const selectPerformanceMetrics = (state) =>
-  state.tasks.performanceMetrics;
-export const selectCacheStatus = (state) => state.tasks.cacheStatus;
-export const selectLastFetchDuration = (state) =>
-  state.tasks.performanceMetrics.lastFetchDuration;
-export const selectLastFetchSource = (state) =>
-  state.tasks.performanceMetrics.lastFetchSource;
-export const selectFetchHistory = (state) =>
-  state.tasks.performanceMetrics.fetchHistory;
+export const selectAllTasksMeta = (state) => state.tasks.allTasksMeta;
+export const selectLookups = (state) => state.tasks.lookups;
+export const selectLookupLoading = (state) => state.tasks.lookupLoading;

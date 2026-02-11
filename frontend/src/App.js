@@ -1,13 +1,8 @@
 import React from 'react';
-import TasksList from './features/tasks/TasksList';
-import './App.css';
+import DemoFlow from './features/tasks/DemoFlow';
 
 function App() {
-  return (
-    <div className="App">
-      <TasksList />
-    </div>
-  );
+  return <DemoFlow />;
 }
 
 export default App;
